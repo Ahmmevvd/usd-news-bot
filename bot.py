@@ -3,7 +3,8 @@ import csv, io, json, os, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
 CALENDAR = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-FRED = "https://fred.stlouisfed.org/graph/fredgraph.csv?id="
+TREASURY = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+            "daily-treasury-rates.csv/{y}/all?type={t}&field_tdr_date_value={y}&page&_format=csv")
 HOURS = float(os.getenv("HOURS_BEFORE", "3"))
 IMPACTS = {"High", "Medium"}
 STATE = "sent.json"
@@ -13,16 +14,24 @@ def get(url):
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read().decode("utf-8")
 
-def change(series, days=10):
-    """Tbeddil (b points %) f akhir `days` jours de cotation."""
-    rows = list(csv.reader(io.StringIO(get(FRED + series))))[1:]
-    vals = [(d, float(v)) for d, v in rows if v not in ("", ".")]
-    return vals[-1][1] - vals[-1 - days][1], vals[-1][0]
+def change(kind, column, days=10):
+    """Tbeddil (b points %) f akhir `days` jours de cotation (data: US Treasury)."""
+    year = datetime.now(timezone.utc).year
+    vals = {}
+    for y in (year, year - 1):
+        for row in csv.DictReader(io.StringIO(get(TREASURY.format(y=y, t=kind)))):
+            row = {k.strip().lower(): v for k, v in row.items() if k}
+            if row.get(column):
+                vals[datetime.strptime(row["date"], "%m/%d/%Y")] = float(row[column])
+        if len(vals) > days:      # f bdyat l 3am n7tajo l 3am li fat
+            break
+    dates = sorted(vals)
+    return vals[dates[-1]] - vals[dates[-1 - days]], f"{dates[-1]:%Y-%m-%d}"
 
 def background_bias():
     try:
-        d2, date = change("DGS2")      # yield 2 ans: chno kayntder souq mn Fed
-        real, _ = change("DFII10")     # real yield 10 ans
+        d2, date = change("daily_treasury_yield_curve", "2 yr")        # yield 2 ans: chno kayntder souq mn Fed
+        real, _ = change("daily_treasury_real_yield_curve", "10 yr")  # real yield 10 ans
     except Exception as e:
         return f"Bias: ma qditch njib data dyal yields ({type(e).__name__})."
     score = sum(1 if x > 0.05 else -1 if x < -0.05 else 0 for x in (d2, real))
