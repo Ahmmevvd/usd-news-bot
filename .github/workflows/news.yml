@@ -1,0 +1,31 @@
+name: usd-news-bot
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Sift message dyal test"
+        type: boolean
+        default: true
+concurrency: usd-news-bot
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: sent.json
+          key: sent-${{ github.run_id }}
+          restore-keys: sent-
+      - run: python bot.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TEST: ${{ inputs.test && '1' || '' }}
+      - uses: actions/cache/save@v4
+        if: hashFiles('sent.json') != ''
+        with:
+          path: sent.json
+          key: sent-${{ github.run_id }}
