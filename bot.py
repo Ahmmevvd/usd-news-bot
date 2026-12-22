@@ -120,7 +120,7 @@ RULES = [
      r"jobless claims (rise|rose|jump\w*|surge\w*)|layoffs|recession|(gdp|economy) (contracts?|shrinks?|slows?|misses?)|"
      r"weaker than expected|retail sales (fall|fell|drop\w*|miss\w*)",
      "Data d3ifa", WEAK, 2, None),
-    (r"missiles?|air ?strikes?|invasion|invades?|escalat\w+|drone strikes?|retaliat\w+|strait of hormuz|blockade|"
+    (r"missiles?|air ?strikes?|invasion|invades?|(tensions?|conflict|war|strikes?|fighting|hostilities) (escalat\w+|intensif\w+)|escalat\w+ (tensions?|conflict|war|strikes?|fighting|hostilities|attacks?)|drone strikes?|retaliat\w+|strait of hormuz|blockade|"
      r"nuclear (test|strike|threat\w*)|military strike", "Tawattur geopolitique", RISK_OFF, 3, None),
     (r"\bwar\b|attacks?\b|explosions?|nuclear|terror\w*|troops", "Dkr 7arb / hojoum", RISK_OFF, 1, None),
     (r"ceasefire|cease-fire|peace (deal|talks|agreement)|(?<!trade )truce|de-escalat\w+|hostages? (released|freed)",
@@ -248,24 +248,79 @@ def bias_text(items, now):
         lines += [f"- {it['title'][:110]} ({it['src']}) {fmt_eff(it['eff'])}" for it in top if fmt_eff(it["eff"])]
     return "\n".join(lines), {a: res[a]["label"] for a in ASSETS}
 
+BROAD = re.compile(r"fed\b|inflation|cpi|jobs|payroll|unemploy|tariff|trade|oil|gold|dollar|stocks?|market|rates?\b|treasury|"
+                   r"bank|war\b|iran|israel|china|russia|ukraine|sanction|trump|nvidia|chips?|earnings|ceasefire|missile|"
+                   r"strike|shutdown|debt|gdp|economy|recession|opec|crypto|bitcoin|powell|warsh")
+AI_MAX = 40
+AI_SYSTEM = (
+    "You are a cautious macro/markets analyst. You get a JSON list of news headlines (id, source, title, summary). "
+    "For each one decide the likely immediate effect on XAUUSD (gold), DXY (US dollar index), NDX (Nasdaq 100) and US30. "
+    "Reply with ONLY a JSON array, one object per input id: "
+    '{"id":int,"impact":0-5,"XAU":-1|0|1,"DXY":-1|0|1,"NDX":-1|0|1,"US30":-1|0|1,"reason":"..."}. '
+    "1 = price likely rises, -1 = falls, 0 = no clear effect. impact 0 = irrelevant (human interest, crime, human rights, "
+    "personal finance, sport, entertainment, opinion/analysis/explainer, or a mere mention of a topic). "
+    "1-2 = minor. 3 = clearly market-moving news. 4-5 = major real event or surprise (central bank decision, big tariff "
+    "announcement, major military escalation, big CPI/NFP surprise). Judge the actual event, not keywords: e.g. 'pre-war levels' "
+    "is not war, and an export recovery that eases a blockade is not escalation. Be conservative: most headlines are 0. "
+    "If effects are genuinely ambiguous, use 0. reason: max 12 words, in Moroccan Darija written with Latin letters."
+)
+
+def ai_analyse(cands):
+    key = os.getenv("ANTHROPIC_API_KEY")
+    if not key or not cands:
+        return None
+    rows = [{"id": i, "source": c["src"], "title": c["title"][:220], "summary": c["summary"][:250]}
+            for i, c in enumerate(cands)]
+    body = json.dumps({"model": os.getenv("AI_MODEL", "claude-haiku-5-5"), "max_tokens": 4000, "system": AI_SYSTEM,
+                       "messages": [{"role": "user", "content": json.dumps(rows, ensure_ascii=False)}]}).encode()
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", body,
+                                 {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+    try:
+        out = json.loads(urllib.request.urlopen(req, timeout=90).read())["content"][0]["text"]
+        data = json.loads(out[out.index("["):out.rindex("]") + 1])
+        res = {}
+        for d in data:
+            c = cands[int(d["id"])]
+            k = max(c["trust"], 2) / 2
+            imp = max(0.0, min(5.0, float(d.get("impact", 0))))
+            res[int(d["id"])] = ({a: max(-4.0, min(4.0, max(-1, min(1, int(d.get(a, 0)))) * imp * k)) for a in ASSETS},
+                                 [str(d.get("reason", ""))[:120]] if imp > 0 else [])
+        return res
+    except Exception as ex:
+        print("AI error:", type(ex).__name__, getattr(ex, "code", ""))
+        return None
+
 def process_news(state, fetched, now):
     first = "init" not in state
-    seen, items, alerts = state.setdefault("seen", {}), state.setdefault("items", []), []
+    seen, items, alerts, cands = state.setdefault("seen", {}), state.setdefault("items", []), [], []
     cutoff = now - timedelta(hours=WINDOW_H)
     for it in sorted(fetched, key=lambda x: x["time"]):
         if it["id"] in seen:
             continue
         seen[it["id"]] = now.timestamp()
-        personal = not it["src"].startswith("Trump") and re.search(r"\?|\b(I|my|me|we)\b", it["title"])
-        if it["time"] < cutoff or personal or duplicate(it["title"], [i["title"] for i in items]):
+        personal = not it["src"].startswith("Trump") and re.search(
+            r"\?|\b(I|my|me|we)\b|torture|executions?|sentenced|jailed|murder|stabb\w+|trial\b", it["title"])
+        if it["time"] < cutoff or personal or duplicate(it["title"], [i["title"] for i in items] + [c["title"] for c in cands]):
             continue
-        eff, labels = score(it)
-        trump = it["src"].startswith("Trump") and bool(TRUMP_KW.search(it["title"].lower()))
+        cands.append(it)
+    ai = ai_analyse([c for c in cands if BROAD.search((c["title"] + " " + c["summary"][:150]).lower())][-AI_MAX:]) \
+        if os.getenv("ANTHROPIC_API_KEY") else None
+    sent_to_ai = [c for c in cands if BROAD.search((c["title"] + " " + c["summary"][:150]).lower())][-AI_MAX:]
+    idx = {id(c): i for i, c in enumerate(sent_to_ai)}
+    state["ai"] = ai is not None
+    for it in cands:
+        if ai is not None:
+            if id(it) not in idx:
+                continue
+            eff, labels = ai.get(idx[id(it)], ({a: 0.0 for a in ASSETS}, []))
+            trump = False
+        else:
+            eff, labels = score(it)
+            trump = it["src"].startswith("Trump") and bool(TRUMP_KW.search(it["title"].lower()))
         impact = max(abs(v) for v in eff.values())
         if (not labels or impact < STORE_MIN) and not trump:
             continue
-        rec = {"t": it["time"].timestamp(), "title": it["title"], "src": it["src"], "eff": eff}
-        items.append(rec)
+        items.append({"t": it["time"].timestamp(), "title": it["title"], "src": it["src"], "eff": eff})
         if not first and (impact >= ALERT_MIN or trump):
             alerts.append((impact, it, eff, labels, trump))
     state["items"] = [i for i in items if i["t"] >= cutoff.timestamp()]
@@ -316,7 +371,7 @@ def main():
         txt, _ = bias_text(tmp["items"], now)
         ok = sum(isinstance(v, int) and v > 0 for v in status.values())
         report = "\n".join(f"{'OK ' if isinstance(v, int) and v > 0 else 'XX '}{k}: {v}" for k, v in status.items())
-        return send(f"Test: l bot khdam. Sources khddamin: {ok}/{len(SOURCES)}\n{report}\n\n{txt}\n\n{background_bias()}")
+        return send(f"Test: l bot khdam. Sources khddamin: {ok}/{len(SOURCES)} | AI: {'ON' if tmp.get('ai') else 'OFF (rules)'}\n{report}\n\n{txt}\n\n{background_bias()}")
 
     alerts, first = process_news(state, fetched, now)
     text, labels = bias_text(state["items"], now)
