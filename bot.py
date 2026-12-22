@@ -78,7 +78,6 @@ def due(events, now, sent):
 # (smiya, RSS, tiqa: 3 = rasmi, 2 = moustaqir, 1 = analyst). Bddel kif bghiti.
 SOURCES = [
     ("Fed", "https://www.federalreserve.gov/feeds/press_all.xml", 3),
-    ("BLS", "https://www.bls.gov/feed/bls_latest.rss", 3),
     ("White House", "https://www.whitehouse.gov/news/feed/", 2),
     ("Trump (Truth Social)", "https://trumpstruth.org/feed", 2),  # site ghayr rasmi
     ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html", 2),
@@ -86,12 +85,14 @@ SOURCES = [
     ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_topstories", 2),
     ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml", 2),
     ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml", 2),
-    ("FXStreet", "https://www.fxstreet.com/rss/news", 1),
+    ("CNBC World", "https://www.cnbc.com/id/100727362/device/rss/rss.html", 2),
+    ("Yahoo Finance", "https://finance.yahoo.com/news/rssindex", 2),
 ]
 ASSETS = ["XAU", "DXY", "NDX", "US30"]
 NAMES = {"XAU": "XAUUSD", "DXY": "DXY", "NDX": "Nasdaq", "US30": "US30"}
+STORE_MIN = 1.5      # a9al mn hadchi ma kayd5ol l bias
 ALERT_MIN = 2.5      # 9wwet l khbar bach ykoun alert
-BIAS_MIN = 3.0       # net bach ykoun BULLISH / BEARISH
+BIAS_MIN = 5.0       # net bach ykoun BULLISH / BEARISH
 WINDOW_H, HALF_LIFE_H, MAX_ALERTS = 24, 6.0, 5
 
 HAWK = {"XAU": -1, "DXY": 1, "NDX": -1, "US30": -1}
@@ -120,25 +121,27 @@ RULES = [
      r"jobless claims (rise|rose|jump\w*|surge\w*)|layoffs|recession|(gdp|economy) (contracts?|shrinks?|slows?|misses?)|"
      r"weaker than expected|retail sales (fall|fell|drop\w*|miss\w*)",
      "Data d3ifa", WEAK, 2, None),
-    (r"\bwar\b|missiles?|air ?strikes?|invasion|invades?|attacks?\b|explosions?|escalat\w+|"
-     r"nuclear|drone strikes?|retaliat\w+|strait of hormuz|blockade|terror\w*",
-     "Tawattur geopolitique", RISK_OFF, 3, None),
-    (r"ceasefire|cease-fire|peace (deal|talks|agreement)|truce|de-escalat\w+|hostages? (released|freed)",
+    (r"missiles?|air ?strikes?|invasion|invades?|escalat\w+|drone strikes?|retaliat\w+|strait of hormuz|blockade|"
+     r"nuclear (test|strike|threat\w*)|military strike", "Tawattur geopolitique", RISK_OFF, 3, None),
+    (r"\bwar\b|attacks?\b|explosions?|nuclear|terror\w*|troops", "Dkr 7arb / hojoum", RISK_OFF, 1, None),
+    (r"ceasefire|cease-fire|peace (deal|talks|agreement)|(?<!trade )truce|de-escalat\w+|hostages? (released|freed)",
      "Tahdi2a geopolitique", RISK_ON, 3, None),
-    (r"tariffs? (cut|cuts|pause\w*|delay\w*|removed|lifted|rolled back|exempt\w*)|trade (deal|agreement|truce)|"
-     r"sanctions (lifted|eased|relief)", "Takhfif tariffs / trade deal", RELIEF, 3, "tariff"),
+    (r"tariffs? (cut|cuts|pause\w*|delay\w*|removed|lifted|rolled back|exempt\w*)|sanctions (lifted|eased|relief)",
+     "Takhfif tariffs", RELIEF, 3, "tariff"),
+    (r"trade (deal|agreement|truce)", "Trade deal", RELIEF, 2, "tariff"),
     (r"tariffs?|trade war|import dut(y|ies)|sanctions", "Tariffs / sanctions", TARIFF, 2, "tariff"),
     (r"bank (failure|collapse|run)|sovereign default|debt ceiling|government shutdown|credit downgrade|downgrades? (the )?u\.?s",
      "Khatar mali", RISK_OFF, 2, None),
     (r"oil (prices )?(surge\w*|jump\w*|soar\w*|spik\w+|rall\w+)", "Naft tal3", HAWK, 1, None),
     (r"(beats?|tops?) (earnings|estimates|expectations)|record (revenue|profit)|raises? (guidance|outlook)",
-     "Nata2ij qwia", BEAT, 1, None),
+     "Nata2ij qwia", BEAT, 2, None),
     (r"misses? (earnings|estimates|expectations)|cuts? (guidance|outlook)|profit warning",
-     "Nata2ij d3ifa", MISS, 1, None),
+     "Nata2ij d3ifa", MISS, 2, None),
     (r"central banks? (buy\w*|purchas\w+)", "Banks markaziya kat chri dhahab", {"XAU": 1}, 2, None),
     (r"dollar (surge\w*|rall\w+|jump\w*|strengthen\w*)", "Dollar tal3", {"DXY": 1, "XAU": -1}, 1, None),
     (r"dollar (slump\w*|fall|fell|weaken\w*|drop\w*|slide\w*)", "Dollar habet", {"DXY": -1, "XAU": 1}, 1, None),
 ]
+SPEC = re.compile(r"\?|\b(what it means|could|may|might|would|explainer|analysis|opinion|outlook|why)\b")
 NEG = re.compile(r"\b(no|not|without|delay\w*|rules? out|ruled out|fewer|against|unlikely|avoid\w*)\s+(\w+\s+)?$")
 TRUMP_KW = re.compile(r"tariff|fed\b|powell|rates?\b|china|iran|russia|ukraine|israel|oil|dollar|tax|trade|sanction|"
                       r"war\b|economy|inflation|treasury|nvidia|chips?|deal|stock|market|bitcoin|crypto|gold|ban\b")
@@ -191,7 +194,8 @@ def fetch_all(now):
     return items, status
 
 def score(item):
-    text = (item["title"] + ". " + item["summary"][:300]).lower()
+    text = item["title"].lower()
+    spec = 0.5 if SPEC.search(text) else 1.0
     eff, labels, used = dict.fromkeys(ASSETS, 0.0), [], set()
     for pat, label, vec, w, grp in RULES:
         if grp and grp in used:
@@ -202,7 +206,7 @@ def score(item):
         used.add(grp) if grp else None
         labels.append(label)
         for a, s in vec.items():
-            eff[a] += s * w * item["trust"] / 2
+            eff[a] += s * w * item["trust"] / 2 * spec
     return {a: max(-4.0, min(4.0, v)) for a, v in eff.items()}, labels
 
 def norm(title):
@@ -258,7 +262,7 @@ def process_news(state, fetched, now):
         eff, labels = score(it)
         trump = it["src"].startswith("Trump") and bool(TRUMP_KW.search(it["title"].lower()))
         impact = max(abs(v) for v in eff.values())
-        if not labels and not trump:
+        if (not labels or impact < STORE_MIN) and not trump:
             continue
         rec = {"t": it["time"].timestamp(), "title": it["title"], "src": it["src"], "eff": eff}
         items.append(rec)
