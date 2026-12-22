@@ -23,6 +23,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           TEST: ${{ inputs.test && '1' || '' }}
       - uses: actions/cache/save@v4
         if: hashFiles('sent.json') != ''
