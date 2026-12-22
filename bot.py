@@ -79,14 +79,13 @@ def due(events, now, sent):
 SOURCES = [
     ("Fed", "https://www.federalreserve.gov/feeds/press_all.xml", 3),
     ("White House", "https://www.whitehouse.gov/news/feed/", 2),
-    ("Trump (Truth Social)", "https://trumpstruth.org/feed", 2),  # site ghayr rasmi
+    ("Trump (Truth Social)", "https://trumpstruth.org/feed", 1),  # site ghayr rasmi
     ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html", 2),
     ("CNBC Economy", "https://www.cnbc.com/id/20910258/device/rss/rss.html", 2),
     ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_topstories", 2),
     ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml", 2),
     ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml", 2),
     ("CNBC World", "https://www.cnbc.com/id/100727362/device/rss/rss.html", 2),
-    ("Yahoo Finance", "https://finance.yahoo.com/news/rssindex", 2),
 ]
 ASSETS = ["XAU", "DXY", "NDX", "US30"]
 NAMES = {"XAU": "XAUUSD", "DXY": "DXY", "NDX": "Nasdaq", "US30": "US30"}
@@ -194,7 +193,7 @@ def fetch_all(now):
     return items, status
 
 def score(item):
-    text = item["title"].lower()
+    text = re.sub(r"pre-war|post-war", "", item["title"].lower())
     spec = 0.5 if SPEC.search(text) else 1.0
     eff, labels, used = dict.fromkeys(ASSETS, 0.0), [], set()
     for pat, label, vec, w, grp in RULES:
@@ -242,7 +241,7 @@ def bias_text(items, now):
         r = res[a]
         strength = "qwi" if abs(r["net"]) >= 2 * BIAS_MIN else "motawassit" if r["label"] != "NEUTRE" else ""
         note = " (news mtdaddin)" if r["label"] == "NEUTRE" and min(r["pos"], r["neg"]) >= 2 else ""
-        lines.append(f"{NAMES[a]}: {r['label']} {strength}{note}  [{r['net']:+.1f} | +{r['pos']:.1f} / -{r['neg']:.1f}]".replace("  [", " ["))
+        lines.append(f"{NAMES[a]}: {r['label']} {strength}{note}  [{r['net']:+.1f} | +{r['pos']:.1f} / -{r['neg']:.1f}]".replace("  [", " [").replace("  ", " "))
     lines.append("DXY BULLISH = dollar qwi.")
     if top:
         lines.append("\nAqwa news:")
@@ -257,7 +256,8 @@ def process_news(state, fetched, now):
         if it["id"] in seen:
             continue
         seen[it["id"]] = now.timestamp()
-        if it["time"] < cutoff or duplicate(it["title"], [i["title"] for i in items]):
+        personal = not it["src"].startswith("Trump") and re.search(r"\?|\b(I|my|me|we)\b", it["title"])
+        if it["time"] < cutoff or personal or duplicate(it["title"], [i["title"] for i in items]):
             continue
         eff, labels = score(it)
         trump = it["src"].startswith("Trump") and bool(TRUMP_KW.search(it["title"].lower()))
