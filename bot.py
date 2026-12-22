@@ -1,5 +1,7 @@
-"""Bot Telegram: alerte 3h qbel khbar USD + bias fondamental (dhahab / Nasdaq)."""
-import csv, io, json, os, urllib.parse, urllib.request
+"""Bot Telegram: calendrier USD + news (RSS) + bias XAUUSD / Nasdaq / US30 / DXY."""
+import csv, io, json, os, re, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 
 CALENDAR = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
@@ -34,13 +36,13 @@ def background_bias():
         real, _ = change("daily_treasury_real_yield_curve", "10 yr")  # real yield 10 ans
     except Exception as e:
         return f"Bias: ma qditch njib data dyal yields ({type(e).__name__})."
-    score = sum(1 if x > 0.05 else -1 if x < -0.05 else 0 for x in (d2, real))
-    if score > 0:
+    sig = [1 if x > 0.05 else -1 if x < -0.05 else 0 for x in (d2, real)]
+    if sig == [1, 1]:
         gold, ndx = "BEARISH", "pression l ta7t"
-    elif score < 0:
+    elif sig == [-1, -1]:
         gold, ndx = "BULLISH", "da3m l fo9"
     else:
-        gold, ndx = "NEUTRE", "neutre"
+        gold, ndx = "NEUTRE (l indicateurs ma ttafqouch)", "neutre"
     return (f"Bias (yields, 10 jours, data {date}):\n"
             f"2Y: {d2:+.2f} | Real 10Y: {real:+.2f}\n"
             f"Dhahab: {gold}\nNasdaq: {ndx}")
@@ -72,6 +74,211 @@ def due(events, now, sent):
             out.append((when, key, e))
     return sorted(out, key=lambda x: x[0])
 
+# ---------------------------------------------------------------- NEWS ----
+# (smiya, RSS, tiqa: 3 = rasmi, 2 = moustaqir, 1 = analyst). Bddel kif bghiti.
+SOURCES = [
+    ("Fed", "https://www.federalreserve.gov/feeds/press_all.xml", 3),
+    ("BLS", "https://www.bls.gov/feed/bls_latest.rss", 3),
+    ("White House", "https://www.whitehouse.gov/news/feed/", 2),
+    ("Trump (Truth Social)", "https://trumpstruth.org/feed", 2),  # site ghayr rasmi
+    ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html", 2),
+    ("CNBC Economy", "https://www.cnbc.com/id/20910258/device/rss/rss.html", 2),
+    ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_topstories", 2),
+    ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml", 2),
+    ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml", 2),
+    ("FXStreet", "https://www.fxstreet.com/rss/news", 1),
+]
+ASSETS = ["XAU", "DXY", "NDX", "US30"]
+NAMES = {"XAU": "XAUUSD", "DXY": "DXY", "NDX": "Nasdaq", "US30": "US30"}
+ALERT_MIN = 2.5      # 9wwet l khbar bach ykoun alert
+BIAS_MIN = 3.0       # net bach ykoun BULLISH / BEARISH
+WINDOW_H, HALF_LIFE_H, MAX_ALERTS = 24, 6.0, 5
+
+HAWK = {"XAU": -1, "DXY": 1, "NDX": -1, "US30": -1}
+DOVE = {"XAU": 1, "DXY": -1, "NDX": 1, "US30": 1}
+RISK_OFF = {"XAU": 1, "DXY": 1, "NDX": -1, "US30": -1}
+RISK_ON = {"XAU": -1, "DXY": -1, "NDX": 1, "US30": 1}
+STRONG = {"XAU": -1, "DXY": 1, "US30": 1}
+WEAK = {"XAU": 1, "DXY": -1}
+TARIFF = {"XAU": 1, "DXY": 1, "NDX": -1, "US30": -1}
+RELIEF = {"XAU": -1, "NDX": 1, "US30": 1}
+BEAT = {"NDX": 1, "US30": 1}
+MISS = {"NDX": -1, "US30": -1}
+
+# (regex, wasf, ta2tir, we9n, group). Fi group: awwal match ghir li kay7seb.
+RULES = [
+    (r"rate hikes?|raises? (interest )?rates?|hikes? (interest )?rates?|hawkish|higher for longer|"
+     r"further tightening|hotter[- ]than[- ]expected|inflation (rises|rose|accelerat\w+|surg\w+|jumps?|jumped)",
+     "Hawkish / inflation tal3a", HAWK, 3, None),
+    (r"rate cuts?|cuts? (interest )?rates?|dovish|quantitative easing|policy easing|"
+     r"cooler[- ]than[- ]expected|inflation (cools|cooled|eases|eased|slows|slowed|falls|fell|declin\w+)",
+     "Dovish / inflation habta", DOVE, 3, None),
+    (r"payrolls? (rise|rose|beat|jump\w*|surg\w+)|unemployment (falls|fell|drops|dropped)|"
+     r"retail sales (rise|rose|jump\w*|beat)|(gdp|economy) (grew|beats?|accelerat\w+)|better than expected",
+     "Data qwia", STRONG, 2, None),
+    (r"payrolls? (fall|fell|drop\w*|declin\w+|miss\w*|shrink\w*)|unemployment (rises|rose|jumps?|climbs?)|"
+     r"jobless claims (rise|rose|jump\w*|surge\w*)|layoffs|recession|(gdp|economy) (contracts?|shrinks?|slows?|misses?)|"
+     r"weaker than expected|retail sales (fall|fell|drop\w*|miss\w*)",
+     "Data d3ifa", WEAK, 2, None),
+    (r"\bwar\b|missiles?|air ?strikes?|invasion|invades?|attacks?\b|explosions?|escalat\w+|"
+     r"nuclear|drone strikes?|retaliat\w+|strait of hormuz|blockade|terror\w*",
+     "Tawattur geopolitique", RISK_OFF, 3, None),
+    (r"ceasefire|cease-fire|peace (deal|talks|agreement)|truce|de-escalat\w+|hostages? (released|freed)",
+     "Tahdi2a geopolitique", RISK_ON, 3, None),
+    (r"tariffs? (cut|cuts|pause\w*|delay\w*|removed|lifted|rolled back|exempt\w*)|trade (deal|agreement|truce)|"
+     r"sanctions (lifted|eased|relief)", "Takhfif tariffs / trade deal", RELIEF, 3, "tariff"),
+    (r"tariffs?|trade war|import dut(y|ies)|sanctions", "Tariffs / sanctions", TARIFF, 2, "tariff"),
+    (r"bank (failure|collapse|run)|sovereign default|debt ceiling|government shutdown|credit downgrade|downgrades? (the )?u\.?s",
+     "Khatar mali", RISK_OFF, 2, None),
+    (r"oil (prices )?(surge\w*|jump\w*|soar\w*|spik\w+|rall\w+)", "Naft tal3", HAWK, 1, None),
+    (r"(beats?|tops?) (earnings|estimates|expectations)|record (revenue|profit)|raises? (guidance|outlook)",
+     "Nata2ij qwia", BEAT, 1, None),
+    (r"misses? (earnings|estimates|expectations)|cuts? (guidance|outlook)|profit warning",
+     "Nata2ij d3ifa", MISS, 1, None),
+    (r"central banks? (buy\w*|purchas\w+)", "Banks markaziya kat chri dhahab", {"XAU": 1}, 2, None),
+    (r"dollar (surge\w*|rall\w+|jump\w*|strengthen\w*)", "Dollar tal3", {"DXY": 1, "XAU": -1}, 1, None),
+    (r"dollar (slump\w*|fall|fell|weaken\w*|drop\w*|slide\w*)", "Dollar habet", {"DXY": -1, "XAU": 1}, 1, None),
+]
+NEG = re.compile(r"\b(no|not|without|delay\w*|rules? out|ruled out|fewer|against|unlikely|avoid\w*)\s+(\w+\s+)?$")
+TRUMP_KW = re.compile(r"tariff|fed\b|powell|rates?\b|china|iran|russia|ukraine|israel|oil|dollar|tax|trade|sanction|"
+                      r"war\b|economy|inflation|treasury|nvidia|chips?|deal|stock|market|bitcoin|crypto|gold|ban\b")
+
+def tag(e):
+    return e.tag.rsplit("}", 1)[-1]
+
+def child(e, name):
+    return next((c for c in e if tag(c) == name), None)
+
+def ctext(e, name):
+    c = child(e, name)
+    return (c.text or "").strip() if c is not None else ""
+
+def parse_date(s, default):
+    for fn in (parsedate_to_datetime, lambda x: datetime.fromisoformat(x.replace("Z", "+00:00"))):
+        try:
+            d = fn(s)
+            return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+        except Exception:
+            pass
+    return default
+
+def parse_feed(xml, now):
+    out = []
+    for e in ET.fromstring(xml).iter():
+        if tag(e) not in ("item", "entry"):
+            continue
+        l = child(e, "link")
+        link = ((l.text or "").strip() or l.get("href", "")) if l is not None else ""
+        title = re.sub(r"\s+", " ", ctext(e, "title"))
+        summ = re.sub(r"<[^>]+>|\s+", " ", ctext(e, "description") or ctext(e, "summary"))
+        when = parse_date(ctext(e, "pubDate") or ctext(e, "published") or ctext(e, "updated") or ctext(e, "date"), now)
+        if title:
+            out.append({"id": ctext(e, "guid") or ctext(e, "id") or link or title, "title": title,
+                        "summary": summ.strip(), "link": link, "time": when})
+    return out
+
+def fetch_all(now):
+    items, status = [], {}
+    for name, url, trust in SOURCES:
+        try:
+            got = parse_feed(get(url), now)
+            status[name] = len(got)
+            for g in got:
+                g.update(src=name, trust=trust)
+            items += got
+        except Exception as ex:
+            status[name] = type(ex).__name__
+    return items, status
+
+def score(item):
+    text = (item["title"] + ". " + item["summary"][:300]).lower()
+    eff, labels, used = dict.fromkeys(ASSETS, 0.0), [], set()
+    for pat, label, vec, w, grp in RULES:
+        if grp and grp in used:
+            continue
+        m = re.search(pat, text)
+        if not m or NEG.search(text[max(0, m.start() - 16):m.start()]):
+            continue
+        used.add(grp) if grp else None
+        labels.append(label)
+        for a, s in vec.items():
+            eff[a] += s * w * item["trust"] / 2
+    return {a: max(-4.0, min(4.0, v)) for a, v in eff.items()}, labels
+
+def norm(title):
+    return set(re.findall(r"[a-z0-9]{3,}", title.lower()))
+
+def duplicate(title, others):
+    a = norm(title)
+    return any(a and len(a & b) / len(a | b) >= 0.6 for b in (norm(o) for o in others))
+
+def fmt_eff(eff):
+    return " ".join(f"{NAMES[a]} {'▲' if v > 0 else '▼'}{abs(v):.1f}" for a, v in eff.items() if abs(v) >= 0.5)
+
+def bias_state(items, now):
+    res, top = {}, []
+    for a in ASSETS:
+        pos = neg = 0.0
+        for it in items:
+            age = (now.timestamp() - it["t"]) / 3600
+            v = it["eff"].get(a, 0) * 0.5 ** (age / HALF_LIFE_H)
+            pos, neg = pos + max(v, 0), neg + max(-v, 0)
+        net = pos - neg
+        label = "BULLISH" if net >= BIAS_MIN else "BEARISH" if net <= -BIAS_MIN else "NEUTRE"
+        res[a] = {"net": net, "pos": pos, "neg": neg, "label": label}
+    for it in items:
+        age = (now.timestamp() - it["t"]) / 3600
+        top.append((max(abs(v) for v in it["eff"].values()) * 0.5 ** (age / HALF_LIFE_H), it))
+    return res, [it for _, it in sorted(top, key=lambda x: -x[0])[:3]]
+
+def bias_text(items, now):
+    res, top = bias_state(items, now)
+    lines = ["BIAS (akhir 24h, news jdida tqel aktar):"]
+    for a in ASSETS:
+        r = res[a]
+        strength = "qwi" if abs(r["net"]) >= 2 * BIAS_MIN else "motawassit" if r["label"] != "NEUTRE" else ""
+        note = " (news mtdaddin)" if r["label"] == "NEUTRE" and min(r["pos"], r["neg"]) >= 2 else ""
+        lines.append(f"{NAMES[a]}: {r['label']} {strength}{note}  [{r['net']:+.1f} | +{r['pos']:.1f} / -{r['neg']:.1f}]".replace("  [", " ["))
+    lines.append("DXY BULLISH = dollar qwi.")
+    if top:
+        lines.append("\nAqwa news:")
+        lines += [f"- {it['title'][:110]} ({it['src']}) {fmt_eff(it['eff'])}" for it in top if fmt_eff(it["eff"])]
+    return "\n".join(lines), {a: res[a]["label"] for a in ASSETS}
+
+def process_news(state, fetched, now):
+    first = "init" not in state
+    seen, items, alerts = state.setdefault("seen", {}), state.setdefault("items", []), []
+    cutoff = now - timedelta(hours=WINDOW_H)
+    for it in sorted(fetched, key=lambda x: x["time"]):
+        if it["id"] in seen:
+            continue
+        seen[it["id"]] = now.timestamp()
+        if it["time"] < cutoff or duplicate(it["title"], [i["title"] for i in items]):
+            continue
+        eff, labels = score(it)
+        trump = it["src"].startswith("Trump") and bool(TRUMP_KW.search(it["title"].lower()))
+        impact = max(abs(v) for v in eff.values())
+        if not labels and not trump:
+            continue
+        rec = {"t": it["time"].timestamp(), "title": it["title"], "src": it["src"], "eff": eff}
+        items.append(rec)
+        if not first and (impact >= ALERT_MIN or trump):
+            alerts.append((impact, it, eff, labels, trump))
+    state["items"] = [i for i in items if i["t"] >= cutoff.timestamp()]
+    state["seen"] = {k: v for k, v in seen.items() if v > now.timestamp() - 72 * 3600}
+    state["init"] = True
+    return sorted(alerts, key=lambda x: -x[0]), first
+
+def news_message(alerts):
+    parts = []
+    for impact, it, eff, labels, trump in alerts[:MAX_ALERTS]:
+        why = ", ".join(labels) if labels else "Trump: 9ra b nafsek, ma 3ndich qa3ida"
+        parts.append(f"{it['title'][:200]}\n{it['src']} | {it['time']:%d/%m %H:%M} UTC\n"
+                     f"{why}\n{fmt_eff(eff) or 'ta2tir ghayr wadih'}\n{it['link']}")
+    extra = f"\n\n(+{len(alerts) - MAX_ALERTS} khbar okhra)" if len(alerts) > MAX_ALERTS else ""
+    return "NEWS MOHIMMA\n\n" + "\n\n".join(parts) + extra
+
+# ------------------------------------------------------------ CALENDAR ----
 def message(items, bias):
     parts = []
     for when, _, e in items:
@@ -82,24 +289,54 @@ def message(items, bias):
     return "KHBAR USD QRIB\n\n" + "\n\n".join(parts) + "\n\n" + bias
 
 def send(text):
-    data = urllib.parse.urlencode({"chat_id": os.environ["CHAT_ID"], "text": text[:4000]}).encode()
-    urllib.request.urlopen(f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/sendMessage", data, timeout=30)
+    for i in range(0, len(text), 3900):
+        data = urllib.parse.urlencode({"chat_id": os.environ["CHAT_ID"], "text": text[i:i + 3900],
+                                       "disable_web_page_preview": "true"}).encode()
+        urllib.request.urlopen(f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/sendMessage", data, timeout=30)
 
-def main():
-    if os.getenv("TEST"):
-        return send("Test: l bot khdam.\n\n" + background_bias())
+def load_state():
     try:
         with open(STATE) as f:
-            sent = set(json.load(f))
+            s = json.load(f)
+        return {"sent": s} if isinstance(s, list) else s
     except (OSError, ValueError):
-        sent = set()
-    items = due(json.loads(get(CALENDAR)), datetime.now(timezone.utc), sent)
-    if not items:
-        return print("Walo daba.")
-    send(message(items, background_bias()))
-    sent.update(k for _, k, _ in items)
+        return {}
+
+def main():
+    now = datetime.now(timezone.utc)
+    state = load_state()
+    fetched, status = fetch_all(now)
+    if os.getenv("TEST"):
+        tmp = {}
+        process_news(tmp, fetched, now)
+        txt, _ = bias_text(tmp["items"], now)
+        ok = sum(isinstance(v, int) and v > 0 for v in status.values())
+        report = "\n".join(f"{'OK ' if isinstance(v, int) and v > 0 else 'XX '}{k}: {v}" for k, v in status.items())
+        return send(f"Test: l bot khdam. Sources khddamin: {ok}/{len(SOURCES)}\n{report}\n\n{txt}\n\n{background_bias()}")
+
+    alerts, first = process_news(state, fetched, now)
+    text, labels = bias_text(state["items"], now)
+    changed = labels != state.get("labels")
+    state["labels"] = labels
+    if first:
+        send("Bot bda yqra l news.\n\n" + text)
+    elif alerts:
+        send(news_message(alerts) + "\n\n" + text)
+    elif changed:
+        send("TBEDDEL L BIAS\n\n" + text)
+    print(f"news fetched={len(fetched)} alerts={len(alerts)} status={status}")
+
+    sent = set(state.get("sent", []))
+    try:
+        due_items = due(json.loads(get(CALENDAR)), now, sent)
+        if due_items:
+            send(message(due_items, text + "\n\n" + background_bias()))
+            sent.update(k for _, k, _ in due_items)
+    except Exception as ex:
+        print("calendar error:", type(ex).__name__)
+    state["sent"] = sorted(sent)[-300:]
     with open(STATE, "w") as f:
-        json.dump(sorted(sent)[-300:], f)
+        json.dump(state, f)
 
 if __name__ == "__main__":
     main()
